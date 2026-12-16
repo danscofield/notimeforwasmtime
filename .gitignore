@@ -1,0 +1,10 @@
+# Every build output (lifted C, native harnesses, guest images, test guests).
+/out/
+
+# Cargo
+target/
+
+# Python virtualenv for the test drivers (see README)
+/.venv/
+
+.DS_Store

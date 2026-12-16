@@ -1,0 +1,26 @@
+
+### echo-small: pre-initialized, restored, 12 MiB scratch. Medians of 3000, microseconds
+  restore (host side: reset 12 MiB scratch, remap snapshot)         77.2
+  call, as the host sees it                                         34.9
+      in the guest: provider initialize                                6.0
+      in the guest: copy input in                                      0.0
+      in the guest: run the function (_start)                          7.0
+      in the guest: provider finalize                                  0.0
+      in the guest: result views                                       0.0
+      in the guest: build the result vector                            0.0
+      in the guest, all of the above (measured as one span)          13.1
+  call minus time in the guest: VM entry/exit, argument and result transfer, first-touch faults    21.8
+  total (restore + call)                                           112.8
+
+### cart-2: pre-initialized, restored, 12 MiB scratch. Medians of 3000, microseconds
+  restore (host side: reset 12 MiB scratch, remap snapshot)         77.2
+  call, as the host sees it                                         30.6
+      in the guest: provider initialize                                6.0
+      in the guest: copy input in                                      0.0
+      in the guest: run the function (_start)                          2.2
+      in the guest: provider finalize                                  0.0
+      in the guest: result views                                       0.0
+      in the guest: build the result vector                            0.0
+      in the guest, all of the above (measured as one span)           8.4
+  call minus time in the guest: VM entry/exit, argument and result transfer, first-touch faults    22.2
+  total (restore + call)                                           108.4

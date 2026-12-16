@@ -1,0 +1,44 @@
+### echo-small: Hyperlight REUSED call (no reset), medians of 3000 (microseconds)
+  rt_run: instantiate provider (clear 17 pages, init data)          22.5
+  rt_run: instantiate function (clear 17 pages, init data)          21.1
+  rt_run: run the function (_start)                                  2.3
+  total inside the guest                                            46.1  (sum of the phase medians 46.0)
+    of the total: clearing the two new memories (memset)            41.0
+  VM entry/exit + argument and result transfer (host - guest)        3.9
+  host-measured total for the call (restore not included)           49.9
+### echo-small: Hyperlight call right AFTER A RESTORE, medians of 3000 (microseconds)
+  rt_run: instantiate provider (clear 17 pages, init data)          74.4
+  rt_run: instantiate function (clear 17 pages, init data)          68.8
+  rt_run: run the function (_start)                                  5.3
+  total inside the guest                                           150.2  (sum of the phase medians 148.9)
+    of the total: clearing the two new memories (memset)           138.2
+  VM entry/exit + argument and result transfer (host - guest)       25.9
+  host-measured total for the call (restore not included)          178.8
+### echo-small: wasmtime warm call, medians of 3000 (microseconds)
+  instantiate provider                                               4.5
+  link provider, instantiate function                                7.5
+  run the function (_start)                                          3.4
+  drop the store (teardown)                                         12.0
+  total                                                             30.0  (sum of the phase medians 29.6)
+### cart-2: Hyperlight REUSED call (no reset), medians of 3000 (microseconds)
+  rt_run: instantiate provider (clear 17 pages, init data)          22.5
+  rt_run: instantiate function (clear 17 pages, init data)          20.9
+  rt_run: run the function (_start)                                  1.0
+  total inside the guest                                            44.6  (sum of the phase medians 44.5)
+    of the total: clearing the two new memories (memset)            40.9
+  VM entry/exit + argument and result transfer (host - guest)        3.9
+  host-measured total for the call (restore not included)           48.6
+### cart-2: Hyperlight call right AFTER A RESTORE, medians of 3000 (microseconds)
+  rt_run: instantiate provider (clear 17 pages, init data)          76.9
+  rt_run: instantiate function (clear 17 pages, init data)          71.5
+  rt_run: run the function (_start)                                  1.1
+  total inside the guest                                           152.2  (sum of the phase medians 149.9)
+    of the total: clearing the two new memories (memset)           144.4
+  VM entry/exit + argument and result transfer (host - guest)       27.9
+  host-measured total for the call (restore not included)          181.5
+### cart-2: wasmtime warm call, medians of 3000 (microseconds)
+  instantiate provider                                               4.3
+  link provider, instantiate function                                7.1
+  run the function (_start)                                          1.6
+  drop the store (teardown)                                         11.0
+  total                                                             26.7  (sum of the phase medians 26.3)

@@ -1,0 +1,13 @@
+[package]
+name = "hello-guest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hyperlight-guest-bin = "0.20"
+
+# Workaround: bindgen 0.73.x accepts syn >=2,<4, so a fresh resolve picks syn 3, but
+# bindgen's `prettyplease` feature is built on syn 2 and the two do not compile together.
+# This copy of bindgen 0.73.2 only tightens its syn requirement to 2.x.
+[patch.crates-io]
+bindgen = { path = "../../../vendor/bindgen" }

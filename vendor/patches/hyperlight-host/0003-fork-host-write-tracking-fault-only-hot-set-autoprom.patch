@@ -1,0 +1,356 @@
+From 647b7afefae4913970ec74f2eea5c72bf8c784c1 Mon Sep 17 00:00:00 2001
+From: Daniel Scofield <dscof@MacBook-Pro-118.local>
+Date: Tue, 15 Dec 2026 18:46:10 -0800
+Subject: [PATCH 3/3] fork: host-write tracking, fault-only hot set,
+ autopromote, verify hook, measurement hooks
+
+- fork_host_dirty records HostMemOps writes; restore copies those pages instead of the whole transport area
+- hot set learned from guest stage-2 faults only (HL_FORK_HOT=diff keeps diff learning)
+- faulted pages are promoted into the hot set automatically (HL_FORK_AUTOPROMOTE=0 disables)
+- HL_FORK_TEST_VERIFY byte-compares scratch with the golden image after restore
+- negative controls: HL_FORK_TEST_SKIP_FAULTED, HL_FORK_TEST_NO_HOST_DIRTY
+- measurement hooks: HL_FORK_TEST_SKIP_VCPU_RESET, HL_FORK_TEST_SKIP_COPY, fork_request_tlb_flush/vcpu_reset
+- HL_FORK_COPY_CHUNK compare-and-copy option (default 0, slower)
+---
+ hyperlight-host/src/fork_stats.rs             | 16 +++++
+ .../src/hypervisor/hyperlight_vm/aarch64.rs   |  5 ++
+ hyperlight-host/src/mem/mgr.rs                | 49 ++++++++++---
+ hyperlight-host/src/mem/virtq/mem.rs          | 41 +++++++++++
+ hyperlight-host/src/mem/virtq/mod.rs          |  2 +
+ hyperlight-host/src/sandbox/initialized.rs    | 72 +++++++++++++++----
+ 6 files changed, 164 insertions(+), 21 deletions(-)
+
+diff --git a/hyperlight-host/src/fork_stats.rs b/hyperlight-host/src/fork_stats.rs
+index ac6066a..559fb3a 100644
+--- a/hyperlight-host/src/fork_stats.rs
++++ b/hyperlight-host/src/fork_stats.rs
+@@ -54,3 +54,19 @@ pub(crate) static PROTECT_FAULT: Probe = Probe::new("stage-2 write faults on pro
+ pub fn take_protect_faults() -> u64 {
+     PROTECT_FAULT.count.swap(0, Relaxed)
+ }
++
++static VERIFY_RESTORES: AtomicU64 = AtomicU64::new(0);
++static VERIFY_BAD_RESTORES: AtomicU64 = AtomicU64::new(0);
++static VERIFY_BAD_PAGES: AtomicU64 = AtomicU64::new(0);
++pub(crate) fn record_verify(differing_pages: u64) {
++    VERIFY_RESTORES.fetch_add(1, Relaxed);
++    if differing_pages > 0 {
++        VERIFY_BAD_RESTORES.fetch_add(1, Relaxed);
++        VERIFY_BAD_PAGES.fetch_add(differing_pages, Relaxed);
++    }
++}
++/// FORK test hook (HL_FORK_TEST_VERIFY=1): (restores checked, restores where scratch did not
++/// equal the golden image after the copy, total differing 16 KiB pages), and reset.
++pub fn take_verify() -> (u64, u64, u64) {
++    (VERIFY_RESTORES.swap(0, Relaxed), VERIFY_BAD_RESTORES.swap(0, Relaxed), VERIFY_BAD_PAGES.swap(0, Relaxed))
++}
+diff --git a/hyperlight-host/src/hypervisor/hyperlight_vm/aarch64.rs b/hyperlight-host/src/hypervisor/hyperlight_vm/aarch64.rs
+index af18d18..9db74aa 100644
+--- a/hyperlight-host/src/hypervisor/hyperlight_vm/aarch64.rs
++++ b/hyperlight-host/src/hypervisor/hyperlight_vm/aarch64.rs
+@@ -175,6 +175,11 @@ impl HyperlightVm {
+         result
+     }
+ 
++    /// FORK: make the next guest entry flush the guest TLB (for measuring the flush on its own).
++    pub(crate) fn fork_request_tlb_flush(&mut self) {
++        self.pending_tlb_flush = true;
++    }
++
+     pub(crate) fn get_root_pt(&self) -> Result<u64, AccessPageTableError> {
+         let sregs = self.vm.sregs()?;
+         Ok(sregs.ttbr0_el1 & ((1 << 48) - 2))
+diff --git a/hyperlight-host/src/mem/mgr.rs b/hyperlight-host/src/mem/mgr.rs
+index fa062b3..f6a584e 100644
+--- a/hyperlight-host/src/mem/mgr.rs
++++ b/hyperlight-host/src/mem/mgr.rs
+@@ -647,19 +647,52 @@ impl SandboxMemoryManager<HostSharedMemory> {
+         }
+         self.g2h_consumer = None;
+         self.h2g_consumer = None;
++        // HL_FORK_TEST_SKIP_COPY=1: measurement only (not isolating), skip the page copy but keep
++        // the generation bump and the ring rebuild.
++        let pages = if std::env::var("HL_FORK_TEST_SKIP_COPY").as_deref() == Ok("1") { Some((&[][..], 1)) } else { pages };
+         match pages {
+             // Copy the whole image.
+             None => self.scratch_mem.with_exclusivity(|e| e.as_mut_slice().copy_from_slice(image))?,
+             // Copy only these pages (of `page` bytes each); the rest is unchanged since the image
+             // was put back last, which the caller guarantees (stage-2 write protection).
+-            Some((list, page)) => self.scratch_mem.with_exclusivity(|e| {
+-                let dst = e.as_mut_slice();
+-                for &p in list {
+-                    let a = p * page;
+-                    let b = (a + page).min(dst.len());
+-                    dst[a..b].copy_from_slice(&image[a..b]);
+-                }
+-            })?,
++            // Copy only the parts that differ: a host write into guest memory makes the guest's
++            // next access to that memory slow (measured), so pages and chunks that already hold
++            // the golden bytes are left untouched. HL_FORK_COPY_CHUNK sets the compare granularity
++            // in bytes (default 0: copy whole pages without comparing, which measured fastest).
++            Some((list, page)) => {
++                static CHUNK: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
++                    std::env::var("HL_FORK_COPY_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++                });
++                let chunk = *CHUNK;
++                self.scratch_mem.with_exclusivity(|e| {
++                    let dst = e.as_mut_slice();
++                    for &p in list {
++                        let a = p * page;
++                        let b = (a + page).min(dst.len());
++                        if chunk == 0 {
++                            dst[a..b].copy_from_slice(&image[a..b]);
++                            continue;
++                        }
++                        let mut c = a;
++                        while c < b {
++                            let d = (c + chunk).min(b);
++                            if dst[c..d] != image[c..d] {
++                                dst[c..d].copy_from_slice(&image[c..d]);
++                            }
++                            c = d;
++                        }
++                    }
++                })?
++            }
++        }
++        // FORK test hook (HL_FORK_TEST_VERIFY=1): after the copy, all of scratch must equal the
++        // image byte for byte. Records how many 16 KiB pages differ (read with fork_stats).
++        if std::env::var("HL_FORK_TEST_VERIFY").as_deref() == Ok("1") {
++            let differing = self.scratch_mem.with_exclusivity(|e| {
++                let now = e.as_slice();
++                now.chunks(16 * 1024).zip(image.chunks(16 * 1024)).filter(|(a, b)| a != b).count()
++            })?;
++            crate::fork_stats::record_verify(differing as u64);
+         }
+         // The guest rebuilds its view of the rings only when the transport generation in scratch
+         // changes. The image restores the generation the guest already cached, so publish a
+diff --git a/hyperlight-host/src/mem/virtq/mem.rs b/hyperlight-host/src/mem/virtq/mem.rs
+index e004d8a..6ef4723 100644
+--- a/hyperlight-host/src/mem/virtq/mem.rs
++++ b/hyperlight-host/src/mem/virtq/mem.rs
+@@ -18,6 +18,45 @@ use hyperlight_common::virtq::MemOps;
+ use crate::mem::shared_mem::{HostSharedMemory, SharedMemory};
+ use crate::{HyperlightError, Result, new_error};
+ 
++/// FORK: records the scratch pages the host writes through [`HostMemOps`] (the transport rings and
++/// buffers), so a selective golden restore can put exactly those back. Pages are 16 KiB, the
++/// stage-2 granularity used by the selective restore. Off unless a protected golden image is active.
++pub(crate) mod fork_host_dirty {
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    use parking_lot::Mutex;
++
++    pub(crate) const PAGE: usize = 16 * 1024;
++    static ON: AtomicBool = AtomicBool::new(false);
++    static PAGES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++
++    pub(crate) fn set_tracking(on: bool) {
++        ON.store(on, Ordering::Relaxed);
++        PAGES.lock().clear();
++    }
++
++    pub(crate) fn record(offset: usize, len: usize) {
++        if !ON.load(Ordering::Relaxed) || len == 0 {
++            return;
++        }
++        // Negative control for tests only: drop the record, so host writes are not put back.
++        if std::env::var("HL_FORK_TEST_NO_HOST_DIRTY").as_deref() == Ok("1") {
++            return;
++        }
++        let mut pages = PAGES.lock();
++        for p in offset / PAGE..=(offset + len - 1) / PAGE {
++            if !pages.contains(&p) {
++                pages.push(p);
++            }
++        }
++    }
++
++    /// The pages written since the last call, and forget them.
++    pub(crate) fn take() -> Vec<usize> {
++        core::mem::take(&mut *PAGES.lock())
++    }
++}
++
+ /// Checked copies and atomics over the scratch GVA range.
+ ///
+ /// Clones share the backing mapping and lifecycle lock.
+@@ -65,6 +104,7 @@ unsafe impl MemOps for HostMemOps {
+ 
+     fn write(&self, addr: u64, src: &[u8]) -> Result<()> {
+         let offset = self.to_offset(addr)?;
++        fork_host_dirty::record(offset, src.len());
+         Ok(self.scratch_mem.copy_from_slice(src, offset)?)
+     }
+ 
+@@ -77,6 +117,7 @@ unsafe impl MemOps for HostMemOps {
+ 
+     fn store_release(&self, addr: u64, val: u16) -> Result<()> {
+         let offset = self.to_offset(addr)?;
++        fork_host_dirty::record(offset, 2);
+         Ok(self
+             .scratch_mem
+             .store_atomic::<AtomicU16>(offset, val, Ordering::Release)?)
+diff --git a/hyperlight-host/src/mem/virtq/mod.rs b/hyperlight-host/src/mem/virtq/mod.rs
+index e12e294..d80cc14 100644
+--- a/hyperlight-host/src/mem/virtq/mod.rs
++++ b/hyperlight-host/src/mem/virtq/mod.rs
+@@ -15,6 +15,8 @@
+ 
+ mod codec;
+ mod mem;
++/// FORK: host-write tracking for the selective golden restore.
++pub(crate) use mem::fork_host_dirty;
+ #[cfg(test)]
+ #[allow(deprecated)]
+ pub(crate) mod tests;
+diff --git a/hyperlight-host/src/sandbox/initialized.rs b/hyperlight-host/src/sandbox/initialized.rs
+index ef2887f..abb8998 100644
+--- a/hyperlight-host/src/sandbox/initialized.rs
++++ b/hyperlight-host/src/sandbox/initialized.rs
+@@ -108,8 +108,9 @@ pub struct Sandbox {
+ pub struct GoldenImage {
+     scratch: Vec<u8>,
+     /// With `Sandbox::fork_protect_golden`: the pages (stage-2 pages) kept writable and copied back
+-    /// on every restore; all other scratch pages are write-protected at stage 2.
+-    hot: Option<Vec<usize>>,
++    /// on every restore; all other scratch pages are write-protected at stage 2. A RefCell so a
++    /// restore can promote pages that faulted (automatic promotion).
++    hot: Option<std::cell::RefCell<Vec<usize>>>,
+     sregs: crate::hypervisor::regs::CommonSpecialRegisters,
+     stack_top: u64,
+     next_action: super::snapshot::NextAction,
+@@ -124,7 +125,7 @@ impl GoldenImage {
+ 
+     /// Number of stage-2 pages kept writable and copied back on every restore, if protected.
+     pub fn hot_pages(&self) -> Option<usize> {
+-        self.hot.as_ref().map(|h| h.len())
++        self.hot.as_ref().map(|h| h.borrow().len())
+     }
+ }
+ 
+@@ -514,6 +515,7 @@ impl Sandbox {
+         #[cfg(hvf)]
+         crate::hypervisor::virtual_machine::hvf::fork_protect::disable()
+             .map_err(|e| crate::new_error!("stage-2 unprotect: {e:?}"))?;
++        crate::mem::virtq::fork_host_dirty::set_tracking(false);
+         // Unpacked in full so that a new option has to decide whether the
+         // cached plain snapshot still answers it.
+         let SnapshotOptions { scratch_size } = options;
+@@ -793,9 +795,14 @@ impl Sandbox {
+             return Err(error);
+         }
+         let root = golden.sregs.ttbr0_el1 & ((1 << 48) - 2);
+-        self.vm
+-            .reset_vcpu(root, &golden.sregs)
+-            .map_err(HyperlightVmError::Restore)?;
++        // HL_FORK_TEST_SKIP_VCPU_RESET=1 is for measurement only: it is not isolating.
++        if std::env::var("HL_FORK_TEST_SKIP_VCPU_RESET").as_deref() == Ok("1") {
++            self.vm.fork_request_tlb_flush();
++        } else {
++            self.vm
++                .reset_vcpu(root, &golden.sregs)
++                .map_err(HyperlightVmError::Restore)?;
++        }
+         self.vm.set_stack_top(golden.stack_top);
+         self.vm.set_next_action(golden.next_action);
+         self.status = SandboxStatus::Ready;
+@@ -820,14 +827,20 @@ impl Sandbox {
+         let now = self.mem_mgr.fork_copy_scratch()?;
+         let page = fork_protect::PAGE as usize;
+         let pages = now.len().div_ceil(page);
++        // HL_FORK_HOT=diff (old behaviour): every page that differs after the warm-up call, plus
++        // the whole transport area, is hot. Default: only the bookkeeping page at the top of
++        // scratch is hot; the hot set is then learned from the pages the guest actually writes
++        // (fork_promote_faulted), and pages the host writes are tracked separately and put back.
++        let diff = std::env::var("HL_FORK_HOT").as_deref() == Ok("diff");
+         let transport_start = self.mem_mgr.layout.arena_scratch_offset() / page;
+         let mut writable = vec![false; pages];
+         for (p, w) in writable.iter_mut().enumerate() {
+             let a = p * page;
+             let b = (a + page).min(now.len());
+-            *w = p >= transport_start || now[a..b] != golden.scratch[a..b];
++            *w = if diff { p >= transport_start || now[a..b] != golden.scratch[a..b] } else { p + 1 == pages };
+         }
+-        golden.hot = Some((0..pages).filter(|&p| writable[p]).collect());
++        golden.hot = Some(std::cell::RefCell::new((0..pages).filter(|&p| writable[p]).collect()));
++        crate::mem::virtq::fork_host_dirty::set_tracking(true);
+         // Put the image back completely, then protect.
+         self.fork_restore_golden_full(golden)?;
+         let base = self.mem_mgr.layout.get_pt_base_gpa();
+@@ -851,12 +864,28 @@ impl Sandbox {
+         let n = faulted.len();
+         // The page was written: copy the golden content back now, so the hot copy is correct.
+         self.mem_mgr.fork_restore_scratch_image(&golden.scratch, Some((&faulted, fork_protect::PAGE as usize)))?;
++        let mut hot = hot.borrow_mut();
+         hot.extend(faulted);
+         hot.sort_unstable();
+         hot.dedup();
+         Ok(n)
+     }
+ 
++    /// FORK: measurement only. Reset the vCPU in place (as a restore does), with no memory reset.
++    #[cfg(hvf)]
++    pub fn fork_request_vcpu_reset(&mut self) -> Result<()> {
++        let sregs = self.vm.get_snapshot_sregs().map_err(|e| crate::new_error!("{e:?}"))?;
++        let root = sregs.ttbr0_el1 & ((1 << 48) - 2);
++        self.vm.reset_vcpu(root, &sregs).map_err(HyperlightVmError::Restore)?;
++        Ok(())
++    }
++
++    /// FORK: measurement only. Flush the guest TLB on the next entry, with no other reset.
++    #[cfg(hvf)]
++    pub fn fork_request_tlb_flush(&mut self) {
++        self.vm.fork_request_tlb_flush();
++    }
++
+     fn fork_restore_golden_full(&mut self, golden: &GoldenImage) -> Result<()> {
+         self.mem_mgr.fork_restore_scratch_image(&golden.scratch, None)?;
+         let root = golden.sregs.ttbr0_el1 & ((1 << 48) - 2);
+@@ -873,14 +902,30 @@ impl Sandbox {
+         if let Some(hot) = &golden.hot {
+             use crate::hypervisor::virtual_machine::hvf::fork_protect;
+             let base = self.mem_mgr.layout.get_pt_base_gpa();
+-            if let Some(faulted) = fork_protect::take_faulted_and_reprotect(base)
+-                .map_err(|e| crate::new_error!("stage-2 reprotect: {e:?}"))?
+-            {
+-                let mut list = hot.clone();
++            // Automatic promotion (default; HL_FORK_AUTOPROMOTE=0 turns it off): a page the guest
++            // wrote through the protection stays writable and joins the hot set, so it is copied
++            // back on every restore from now on instead of faulting on every call.
++            let autopromote = std::env::var("HL_FORK_AUTOPROMOTE").as_deref() != Ok("0");
++            let faulted = if autopromote {
++                fork_protect::take_faulted_keep_writable(base)
++            } else {
++                fork_protect::take_faulted_and_reprotect(base)
++                    .map_err(|e| crate::new_error!("stage-2 reprotect: {e:?}"))?
++            };
++            if let Some(faulted) = faulted {
++                let mut list = hot.borrow().clone();
++                // Pages the host wrote into scratch through the transport since the last restore.
++                list.extend(crate::mem::virtq::fork_host_dirty::take());
+                 // Negative control for tests only: HL_FORK_TEST_SKIP_FAULTED=1 does not copy back
+                 // pages the guest wrote through the protection, which must then leak.
+                 if std::env::var("HL_FORK_TEST_SKIP_FAULTED").as_deref() != Ok("1") {
+-                    list.extend(faulted);
++                    list.extend(faulted.iter().copied());
++                }
++                if autopromote && !faulted.is_empty() {
++                    let mut h = hot.borrow_mut();
++                    h.extend(faulted);
++                    h.sort_unstable();
++                    h.dedup();
+                 }
+                 return self.mem_mgr.fork_restore_scratch_image(&golden.scratch, Some((&list, fork_protect::PAGE as usize)));
+             }
+@@ -894,6 +939,7 @@ impl Sandbox {
+         #[cfg(hvf)]
+         crate::hypervisor::virtual_machine::hvf::fork_protect::disable()
+             .map_err(|e| crate::new_error!("stage-2 unprotect: {e:?}"))?;
++        crate::mem::virtq::fork_host_dirty::set_tracking(false);
+         if self.status.is_unrecoverable() {
+             return Err(HyperlightError::UnrecoverableSandbox);
+         }
+-- 
+2.54.0 (Apple Git-157)
+

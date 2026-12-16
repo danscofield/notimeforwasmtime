@@ -1,0 +1,11 @@
+[package]
+name = "probe-host"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hyperlight-host = { version = "0.20", default-features = false, features = ["hvf"] }
+
+# Local fork of hyperlight-host 0.20.0 (../../fork/hyperlight-host), for restore experiments.
+[patch.crates-io]
+hyperlight-host = { path = "../../../vendor/hyperlight-host" }

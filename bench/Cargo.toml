@@ -1,0 +1,17 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hyperlight-host = { version = "0.20", default-features = false, features = ["hvf"] }
+wasmtime = { version = "38.0.4", default-features = false, features = ["std", "runtime", "cranelift"] }
+anyhow = "1"
+
+# Keep this crate out of any parent workspace.
+[workspace]
+
+# Local fork of hyperlight-host 0.20.0, for the restore experiments.
+[patch.crates-io]
+hyperlight-host = { path = "../vendor/hyperlight-host" }

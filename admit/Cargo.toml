@@ -1,0 +1,15 @@
+[package]
+name = "admit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Admission validator for trampolined Shopify Function wasm modules"
+
+[dependencies]
+wasmparser = "0.239"
+
+[dev-dependencies]
+wat = "1"
+
+# Keep this crate out of any parent workspace.
+[workspace]

@@ -1,0 +1,493 @@
+From 6c68f9493568936ed9acff15941d6870f957a7bc Mon Sep 17 00:00:00 2001
+From: fork <fork@local>
+Date: Tue, 15 Dec 2026 18:34:07 -0800
+Subject: [PATCH 2/3] golden-image restore (host memcpy of scratch) with
+ stage-2 write protection: copy back only hot pages and pages the guest wrote
+ through the protection; adaptive hot set
+
+---
+ hyperlight-host/src/fork_stats.rs             |  12 ++
+ .../src/hypervisor/virtual_machine/hvf/mod.rs | 147 +++++++++++++-
+ hyperlight-host/src/lib.rs                    |   2 +
+ hyperlight-host/src/mem/mgr.rs                |  40 ++++
+ hyperlight-host/src/sandbox/initialized.rs    | 179 ++++++++++++++++++
+ hyperlight-host/src/sandbox/mod.rs            |   2 +-
+ 6 files changed, 373 insertions(+), 9 deletions(-)
+
+diff --git a/hyperlight-host/src/fork_stats.rs b/hyperlight-host/src/fork_stats.rs
+index 4cde626..ac6066a 100644
+--- a/hyperlight-host/src/fork_stats.rs
++++ b/hyperlight-host/src/fork_stats.rs
+@@ -42,3 +42,15 @@ pub fn inplace_reset_coverage() -> (u64, u64, u64, u64) {
+     (COV[0].load(Relaxed), COV[1].load(Relaxed), COV[2].load(Relaxed), COV[3].load(Relaxed))
+ }
+ pub(crate) static COV: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
++
++impl Probe {
++    pub(crate) fn count_one(&self) {
++        self.count.fetch_add(1, Relaxed);
++    }
++}
++/// FORK: number of stage-2 write faults on protected scratch pages.
++pub(crate) static PROTECT_FAULT: Probe = Probe::new("stage-2 write faults on protected scratch pages");
++/// FORK: (count, total ns) and reset.
++pub fn take_protect_faults() -> u64 {
++    PROTECT_FAULT.count.swap(0, Relaxed)
++}
+diff --git a/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs b/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
+index 5e33f06..e54b0aa 100644
+--- a/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
++++ b/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
+@@ -81,6 +81,118 @@ use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
+ /// FORK: every register HVF exposes, for the in-place vCPU reset.
+ mod fork_regs;
+ 
++/// FORK: stage-2 write protection of scratch pages, for the selective golden restore. HVF has one
++/// VM per process, so this state is process-wide. Pages are host pages (16 KiB on Apple silicon),
++/// the granularity of stage-2 protection.
++pub(crate) mod fork_protect {
++    use parking_lot::Mutex;
++
++    use super::{HypervisorError, bindings};
++
++    pub(crate) const PAGE: u64 = 16 * 1024;
++
++    struct State {
++        base: u64,
++        ro: Vec<bool>,
++        faulted: Vec<usize>,
++    }
++
++    static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++    fn protect(ipa: u64, len: u64, writable: bool) -> Result<(), HypervisorError> {
++        let mut flags = (bindings::HV_MEMORY_READ | bindings::HV_MEMORY_EXEC) as u64;
++        if writable {
++            flags |= bindings::HV_MEMORY_WRITE as u64;
++        }
++        unsafe { bindings::hv_vm_protect(bindings::hv_ipa_t(ipa), len as usize, flags) }.is_success()
++    }
++
++    /// Write-protects at stage 2 every page `i` of the range at `base` with `writable[i] == false`.
++    pub(crate) fn enable(base: u64, writable: &[bool]) -> Result<(), HypervisorError> {
++        disable()?;
++        let mut i = 0;
++        while i < writable.len() {
++            if writable[i] {
++                i += 1;
++                continue;
++            }
++            let start = i;
++            while i < writable.len() && !writable[i] {
++                i += 1;
++            }
++            protect(base + start as u64 * PAGE, (i - start) as u64 * PAGE, false)?;
++        }
++        *STATE.lock() = Some(State { base, ro: writable.iter().map(|w| !w).collect(), faulted: Vec::new() });
++        Ok(())
++    }
++
++    /// Makes every page this module protected writable again and forgets the protection. Pages it
++    /// never protected (for example unmapped ones) are left alone.
++    pub(crate) fn disable() -> Result<(), HypervisorError> {
++        if let Some(st) = STATE.lock().take() {
++            let mut i = 0;
++            while i < st.ro.len() {
++                if !st.ro[i] {
++                    i += 1;
++                    continue;
++                }
++                let start = i;
++                while i < st.ro.len() && st.ro[i] {
++                    i += 1;
++                }
++                protect(st.base + start as u64 * PAGE, (i - start) as u64 * PAGE, true)?;
++            }
++        }
++        Ok(())
++    }
++
++    /// Returns the pages unprotected by guest writes since the last call (their contents may have
++    /// changed) and write-protects them again. `None` if no protection is enabled at `base`.
++    pub(crate) fn take_faulted_and_reprotect(base: u64) -> Result<Option<Vec<usize>>, HypervisorError> {
++        let mut guard = STATE.lock();
++        let Some(st) = guard.as_mut() else { return Ok(None) };
++        if st.base != base {
++            return Ok(None);
++        }
++        let pages = core::mem::take(&mut st.faulted);
++        for &p in &pages {
++            protect(st.base + p as u64 * PAGE, PAGE, false)?;
++            st.ro[p] = true;
++        }
++        Ok(Some(pages))
++    }
++
++    /// Returns the pages unprotected by guest writes since the last call and leaves them
++    /// writable (for promoting them into the hot set). `None` if no protection is enabled at `base`.
++    pub(crate) fn take_faulted_keep_writable(base: u64) -> Option<Vec<usize>> {
++        let mut guard = STATE.lock();
++        let st = guard.as_mut()?;
++        if st.base != base {
++            return None;
++        }
++        Some(core::mem::take(&mut st.faulted))
++    }
++
++    /// Called on a stage-2 write fault. If `ipa` is in a protected page, makes the page writable,
++    /// records it and returns true: the guest instruction is then retried as is.
++    pub(crate) fn handle_write_fault(ipa: u64) -> Result<bool, HypervisorError> {
++        let mut guard = STATE.lock();
++        let Some(st) = guard.as_mut() else { return Ok(false) };
++        if ipa < st.base {
++            return Ok(false);
++        }
++        let page = ((ipa - st.base) / PAGE) as usize;
++        if page >= st.ro.len() || !st.ro[page] {
++            return Ok(false);
++        }
++        protect(st.base + page as u64 * PAGE, PAGE, true)?;
++        st.ro[page] = false;
++        st.faulted.push(page);
++        crate::fork_stats::PROTECT_FAULT.count_one();
++        Ok(true)
++    }
++}
++
+ #[allow(
+     dead_code,
+     non_snake_case,
+@@ -752,14 +864,33 @@ impl HvfCpu {
+     }
+ 
+     fn run(&mut self) -> Result<VmExit, HypervisorError> {
+-        let fork_t = std::time::Instant::now();
+-        let ret = unsafe { bindings::hv_vcpu_run(self.id) };
+-        crate::fork_stats::VCPU_RUN.add(fork_t);
+-        if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
+-            *epoch += 1;
+-        }
+-        ret.is_success()?;
+-        let exit = unsafe { self.exit.read() };
++        let exit = loop {
++            let fork_t = std::time::Instant::now();
++            let ret = unsafe { bindings::hv_vcpu_run(self.id) };
++            crate::fork_stats::VCPU_RUN.add(fork_t);
++            if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
++                *epoch += 1;
++            }
++            ret.is_success()?;
++            let exit = unsafe { self.exit.read() };
++            // FORK: a write (by an instruction or by the stage-1 table walker) to a scratch page
++            // the selective golden restore has write-protected: unprotect it, remember it, and
++            // retry the same instruction (the PC is not advanced).
++            if exit.reason == bindings::hv_exit_reason_t::HV_EXIT_REASON_EXCEPTION {
++                use hyperlight_common::arch::exn::{DataFault, DataFaultKind, Exception, decode_syndrome};
++                // HVF reports a write to a page write-protected with hv_vm_protect as a
++                // translation fault (level 3), not a permission fault, so accept either; the
++                // handler only claims faults on pages it protected itself.
++                if let Exception::DataFault(DataFault { is_write, is_s1ptw, kind: DataFaultKind::PermissionFault(_) | DataFaultKind::TranslationFault(_), .. }) =
++                    decode_syndrome(exit.exception.syndrome.0)
++                    && (is_write || is_s1ptw)
++                    && fork_protect::handle_write_fault(exit.exception.physical_address.0)?
++                {
++                    continue;
++                }
++            }
++            break exit;
++        };
+ 
+         use bindings::hv_exit_reason_t;
+         let hl_exit = match exit.reason {
+diff --git a/hyperlight-host/src/lib.rs b/hyperlight-host/src/lib.rs
+index 00adc4f..6e607d4 100644
+--- a/hyperlight-host/src/lib.rs
++++ b/hyperlight-host/src/lib.rs
+@@ -102,6 +102,8 @@ pub use sandbox::QueueConfig;
+ /// A sandbox that can call be used to make multiple calls to guest functions,
+ /// and otherwise reused multiple times
+ pub use sandbox::Sandbox;
++/// FORK: golden image for fast host-side restore.
++pub use sandbox::GoldenImage;
+ /// The lifecycle state of a [`Sandbox`].
+ pub use sandbox::SandboxStatus;
+ /// The re-export for the deprecated `UninitializedSandbox` type.
+diff --git a/hyperlight-host/src/mem/mgr.rs b/hyperlight-host/src/mem/mgr.rs
+index b6a95c3..fa062b3 100644
+--- a/hyperlight-host/src/mem/mgr.rs
++++ b/hyperlight-host/src/mem/mgr.rs
+@@ -633,6 +633,46 @@ impl SandboxMemoryManager<ExclusiveSharedMemory> {
+ }
+ 
+ impl SandboxMemoryManager<HostSharedMemory> {
++    /// FORK: a copy of all of scratch (every byte the guest can write).
++    pub(crate) fn fork_copy_scratch(&mut self) -> Result<Vec<u8>> {
++        Ok(self.scratch_mem.with_exclusivity(|e| e.as_slice().to_vec())?)
++    }
++
++    /// FORK: overwrite all of scratch with `image` (from fork_copy_scratch on this sandbox at a
++    /// quiescent point), then rebuild the transport rings from their bootstrap image, as a normal
++    /// restore does after zeroing scratch.
++    pub(crate) fn fork_restore_scratch_image(&mut self, image: &[u8], pages: Option<(&[usize], usize)>) -> Result<()> {
++        if image.len() != self.scratch_mem.mem_size() {
++            return Err(new_error!("golden image size does not match the scratch size"));
++        }
++        self.g2h_consumer = None;
++        self.h2g_consumer = None;
++        match pages {
++            // Copy the whole image.
++            None => self.scratch_mem.with_exclusivity(|e| e.as_mut_slice().copy_from_slice(image))?,
++            // Copy only these pages (of `page` bytes each); the rest is unchanged since the image
++            // was put back last, which the caller guarantees (stage-2 write protection).
++            Some((list, page)) => self.scratch_mem.with_exclusivity(|e| {
++                let dst = e.as_mut_slice();
++                for &p in list {
++                    let a = p * page;
++                    let b = (a + page).min(dst.len());
++                    dst[a..b].copy_from_slice(&image[a..b]);
++                }
++            })?,
++        }
++        // The guest rebuilds its view of the rings only when the transport generation in scratch
++        // changes. The image restores the generation the guest already cached, so publish a
++        // different one. (Each fast restore also reverts the guest's cached value, so a fixed
++        // different value is enough.)
++        use hyperlight_common::layout::SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET;
++        let at = self.scratch_mem.mem_size() - SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET as usize;
++        let generation = self.scratch_mem.read::<u64>(at)?;
++        self.update_scratch_bookkeeping_item(SCRATCH_TOP_SNAPSHOT_GENERATION_OFFSET, generation ^ (1 << 62))?;
++        let bootstrap = VirtqSnapshot::bootstrap(&self.layout)?;
++        self.restore_virtq(&bootstrap)
++    }
++
+     /// Runs `f` with a view of guest physical memory, including `dynamic`.
+     pub(crate) fn with_guest_memory<T>(
+         &self,
+diff --git a/hyperlight-host/src/sandbox/initialized.rs b/hyperlight-host/src/sandbox/initialized.rs
+index 7ae008c..ef2887f 100644
+--- a/hyperlight-host/src/sandbox/initialized.rs
++++ b/hyperlight-host/src/sandbox/initialized.rs
+@@ -98,6 +98,34 @@ pub struct Sandbox {
+     /// updates its guest log level.
+     #[allow(deprecated)]
+     config: crate::sandbox::SandboxConfiguration,
++    /// FORK: bumped by every restore, snapshot and recreate. A golden image is only valid for the
++    /// epoch it was captured in (same snapshot memory, same scratch layout).
++    fork_epoch: u64,
++}
++
++/// FORK: a host-side copy of all writable guest memory (scratch) and of the vCPU special registers,
++/// taken right after a call returned. `Sandbox::fork_restore_golden` puts it back by a host memcpy.
++pub struct GoldenImage {
++    scratch: Vec<u8>,
++    /// With `Sandbox::fork_protect_golden`: the pages (stage-2 pages) kept writable and copied back
++    /// on every restore; all other scratch pages are write-protected at stage 2.
++    hot: Option<Vec<usize>>,
++    sregs: crate::hypervisor::regs::CommonSpecialRegisters,
++    stack_top: u64,
++    next_action: super::snapshot::NextAction,
++    epoch: u64,
++}
++
++impl GoldenImage {
++    /// Bytes of scratch the image holds (what each full restore copies).
++    pub fn scratch_len(&self) -> usize {
++        self.scratch.len()
++    }
++
++    /// Number of stage-2 pages kept writable and copied back on every restore, if protected.
++    pub fn hot_pages(&self) -> Option<usize> {
++        self.hot.as_ref().map(|h| h.len())
++    }
+ }
+ 
+ /// Deprecated name for [`Sandbox`].
+@@ -172,6 +200,7 @@ impl Sandbox {
+             snapshot: None,
+             pt_root_finder: None,
+             config,
++            fork_epoch: 0,
+         }
+     }
+ 
+@@ -481,6 +510,10 @@ impl Sandbox {
+     #[instrument(err(Debug), skip_all, parent = Span::current())]
+     pub fn snapshot_with_options(&mut self, options: &SnapshotOptions) -> Result<Arc<Snapshot>> {
+         self.check_ready()?;
++        self.fork_epoch += 1;
++        #[cfg(hvf)]
++        crate::hypervisor::virtual_machine::hvf::fork_protect::disable()
++            .map_err(|e| crate::new_error!("stage-2 unprotect: {e:?}"))?;
+         // Unpacked in full so that a new option has to decide whether the
+         // cached plain snapshot still answers it.
+         let SnapshotOptions { scratch_size } = options;
+@@ -714,7 +747,153 @@ impl Sandbox {
+         r
+     }
+ 
++    /// FORK: capture a golden image right after a call returned. Must follow a restore (or a
++    /// fresh build) with no other restore or snapshot in between; use it with
++    /// [`Self::fork_restore_golden`]. The image contains whatever the last call left in memory,
++    /// so the last call must be a host-chosen warm-up call, never a tenant's.
++    pub fn fork_capture_golden(&mut self) -> Result<GoldenImage> {
++        self.check_ready()?;
++        let scratch = self.mem_mgr.fork_copy_scratch()?;
++        let sregs = self
++            .vm
++            .get_snapshot_sregs()
++            .map_err(|e| crate::new_error!("reading special registers: {:?}", e))?;
++        Ok(GoldenImage {
++            scratch,
++            hot: None,
++            sregs,
++            stack_top: self.vm.get_stack_top(),
++            next_action: self.vm.get_next_action(),
++            epoch: self.fork_epoch,
++        })
++    }
++
++    /// FORK: host-side reset to a golden image. Overwrites every byte of scratch (all memory the
++    /// guest can write; snapshot memory is mapped read-only at stage 2) with the image, rebuilds
++    /// the transport rings, and resets the vCPU (all registers) with the image's special
++    /// registers. Nothing the guest did since is trusted or needed. Unlike `restore`, the working
++    /// set stays mapped, so the next call takes no copy-on-write faults.
++    pub fn fork_restore_golden(&mut self, golden: &GoldenImage) -> Result<()> {
++        if self.status.is_unrecoverable() {
++            return Err(HyperlightError::UnrecoverableSandbox);
++        }
++        if golden.epoch != self.fork_epoch {
++            return Err(crate::new_error!(
++                "golden image is stale: the sandbox was restored or snapshotted since it was captured"
++            ));
++        }
++        self.status = SandboxStatus::Poisoned;
++        self.snapshot = None;
++        self.remove_dynamic_mappings()?;
++        let fork_t = std::time::Instant::now();
++        let r = self.fork_restore_scratch(golden);
++        crate::fork_stats::RESTORE_MEMORY.add(fork_t);
++        if let Err(error) = r {
++            self.status = SandboxStatus::Unrecoverable;
++            return Err(error);
++        }
++        let root = golden.sregs.ttbr0_el1 & ((1 << 48) - 2);
++        self.vm
++            .reset_vcpu(root, &golden.sregs)
++            .map_err(HyperlightVmError::Restore)?;
++        self.vm.set_stack_top(golden.stack_top);
++        self.vm.set_next_action(golden.next_action);
++        self.status = SandboxStatus::Ready;
++        Ok(())
++    }
++
++    /// FORK: learn which scratch pages a call writes, then write-protect every other scratch page
++    /// at stage 2, so later golden restores copy back only the hot pages plus any page the guest
++    /// wrote despite the protection (each such write exits to the host and is recorded).
++    ///
++    /// Call it right after `fork_restore_golden(golden)` followed by one host-chosen warm-up call.
++    /// The transport area (rings, both buffer pools, bookkeeping at the top of scratch) is always
++    /// hot, because the host writes it during a call through its own mapping, which stage-2
++    /// protection does not see.
++    #[cfg(hvf)]
++    pub fn fork_protect_golden(&mut self, golden: &mut GoldenImage) -> Result<()> {
++        use crate::hypervisor::virtual_machine::hvf::fork_protect;
++        self.check_ready()?;
++        if golden.epoch != self.fork_epoch {
++            return Err(crate::new_error!("golden image is stale"));
++        }
++        let now = self.mem_mgr.fork_copy_scratch()?;
++        let page = fork_protect::PAGE as usize;
++        let pages = now.len().div_ceil(page);
++        let transport_start = self.mem_mgr.layout.arena_scratch_offset() / page;
++        let mut writable = vec![false; pages];
++        for (p, w) in writable.iter_mut().enumerate() {
++            let a = p * page;
++            let b = (a + page).min(now.len());
++            *w = p >= transport_start || now[a..b] != golden.scratch[a..b];
++        }
++        golden.hot = Some((0..pages).filter(|&p| writable[p]).collect());
++        // Put the image back completely, then protect.
++        self.fork_restore_golden_full(golden)?;
++        let base = self.mem_mgr.layout.get_pt_base_gpa();
++        fork_protect::enable(base, &writable).map_err(|e| crate::new_error!("stage-2 protect: {e:?}"))?;
++        Ok(())
++    }
++
++    /// FORK: move the pages the guest wrote through the protection since the last golden restore
++    /// into the hot set (they stay writable and are copied back on every restore from now on).
++    /// Use it after a few host-chosen warm-up calls, to catch pages the learning diff missed (for
++    /// example pages written with the same bytes they already held). Returns how many it added.
++    #[cfg(hvf)]
++    pub fn fork_promote_faulted(&mut self, golden: &mut GoldenImage) -> Result<usize> {
++        use crate::hypervisor::virtual_machine::hvf::fork_protect;
++        let base = self.mem_mgr.layout.get_pt_base_gpa();
++        let Some(hot) = golden.hot.as_mut() else {
++            return Err(crate::new_error!("golden image is not protected"));
++        };
++        let faulted = fork_protect::take_faulted_keep_writable(base)
++            .ok_or_else(|| crate::new_error!("stage-2 protection is not active"))?;
++        let n = faulted.len();
++        // The page was written: copy the golden content back now, so the hot copy is correct.
++        self.mem_mgr.fork_restore_scratch_image(&golden.scratch, Some((&faulted, fork_protect::PAGE as usize)))?;
++        hot.extend(faulted);
++        hot.sort_unstable();
++        hot.dedup();
++        Ok(n)
++    }
++
++    fn fork_restore_golden_full(&mut self, golden: &GoldenImage) -> Result<()> {
++        self.mem_mgr.fork_restore_scratch_image(&golden.scratch, None)?;
++        let root = golden.sregs.ttbr0_el1 & ((1 << 48) - 2);
++        self.vm.reset_vcpu(root, &golden.sregs).map_err(HyperlightVmError::Restore)?;
++        self.vm.set_stack_top(golden.stack_top);
++        self.vm.set_next_action(golden.next_action);
++        Ok(())
++    }
++
++    /// Scratch part of a golden restore: everything, or with protection only the hot pages and the
++    /// pages the guest wrote through the protection since the last restore.
++    fn fork_restore_scratch(&mut self, golden: &GoldenImage) -> Result<()> {
++        #[cfg(hvf)]
++        if let Some(hot) = &golden.hot {
++            use crate::hypervisor::virtual_machine::hvf::fork_protect;
++            let base = self.mem_mgr.layout.get_pt_base_gpa();
++            if let Some(faulted) = fork_protect::take_faulted_and_reprotect(base)
++                .map_err(|e| crate::new_error!("stage-2 reprotect: {e:?}"))?
++            {
++                let mut list = hot.clone();
++                // Negative control for tests only: HL_FORK_TEST_SKIP_FAULTED=1 does not copy back
++                // pages the guest wrote through the protection, which must then leak.
++                if std::env::var("HL_FORK_TEST_SKIP_FAULTED").as_deref() != Ok("1") {
++                    list.extend(faulted);
++                }
++                return self.mem_mgr.fork_restore_scratch_image(&golden.scratch, Some((&list, fork_protect::PAGE as usize)));
++            }
++            return Err(crate::new_error!("golden image is protected but stage-2 protection is not active"));
++        }
++        self.mem_mgr.fork_restore_scratch_image(&golden.scratch, None)
++    }
++
+     fn restore_inner(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
++        self.fork_epoch += 1;
++        #[cfg(hvf)]
++        crate::hypervisor::virtual_machine::hvf::fork_protect::disable()
++            .map_err(|e| crate::new_error!("stage-2 unprotect: {e:?}"))?;
+         if self.status.is_unrecoverable() {
+             return Err(HyperlightError::UnrecoverableSandbox);
+         }
+diff --git a/hyperlight-host/src/sandbox/mod.rs b/hyperlight-host/src/sandbox/mod.rs
+index d78a669..247b659 100644
+--- a/hyperlight-host/src/sandbox/mod.rs
++++ b/hyperlight-host/src/sandbox/mod.rs
+@@ -50,7 +50,7 @@ pub use config::SandboxConfiguration;
+ #[allow(deprecated)]
+ pub use initialized::MultiUseSandbox;
+ /// Re-export for the `Sandbox` type
+-pub use initialized::{PtRootFinder, Sandbox, SandboxStatus, SnapshotMemoryReader};
++pub use initialized::{GoldenImage, PtRootFinder, Sandbox, SandboxStatus, SnapshotMemoryReader};
+ /// Re-export for `GuestBinary` type
+ pub use uninitialized::GuestBinary;
+ /// Re-export for `UninitializedSandbox` type
+-- 
+2.54.0 (Apple Git-157)
+

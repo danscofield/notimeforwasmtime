@@ -1,0 +1,12 @@
+[package]
+name = "baseline"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+wasmtime = { version = "38.0.4", default-features = false, features = ["std", "runtime", "cranelift"] }
+anyhow = "1.0"
+
+# Keep this crate out of any parent workspace.
+[workspace]

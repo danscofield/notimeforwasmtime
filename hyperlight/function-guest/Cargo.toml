@@ -1,0 +1,22 @@
+[package]
+name = "function-guest"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# Adds a RunProfile guest function that reports phase timings (build with FN_PROFILE=1).
+profile = []
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+hyperlight-guest-bin = "0.20"
+hyperlight-guest = "0.20"
+hyperlight-common = { version = "0.20", default-features = false }
+
+# Workaround: bindgen 0.73.x accepts syn >=2,<4, so a fresh resolve picks syn 3, but
+# bindgen's `prettyplease` feature is built on syn 2 and the two do not compile together.
+# vendor/bindgen is bindgen 0.73.2 with its syn requirement tightened to 2.x.
+[patch.crates-io]
+bindgen = { path = "../../vendor/bindgen" }

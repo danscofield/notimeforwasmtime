@@ -1,0 +1,590 @@
+From b07529e57b1e886256d15333120aa1b90646a3ba Mon Sep 17 00:00:00 2001
+From: fork <fork@local>
+Date: Tue, 15 Dec 2026 18:24:22 -0800
+Subject: [PATCH 1/3] aarch64: reset cached FP/SIMD state on vCPU reset (fixes
+ cross-restore leak of FPCR/Q regs); optional in-place vCPU reset
+ (HL_FORK_VCPU_RESET=inplace); profiling counters
+
+---
+ hyperlight-host/src/fork_stats.rs             |  44 ++++
+ .../virtual_machine/hvf/fork_regs.rs          | 233 ++++++++++++++++++
+ .../src/hypervisor/virtual_machine/hvf/mod.rs | 161 +++++++++++-
+ hyperlight-host/src/lib.rs                    |   2 +
+ hyperlight-host/src/sandbox/initialized.rs    |  19 +-
+ 5 files changed, 453 insertions(+), 6 deletions(-)
+ create mode 100644 hyperlight-host/src/fork_stats.rs
+ create mode 100644 hyperlight-host/src/hypervisor/virtual_machine/hvf/fork_regs.rs
+
+diff --git a/hyperlight-host/src/fork_stats.rs b/hyperlight-host/src/fork_stats.rs
+new file mode 100644
+index 0000000..4cde626
+--- /dev/null
++++ b/hyperlight-host/src/fork_stats.rs
+@@ -0,0 +1,44 @@
++//! FORK: lightweight counters for restore/call profiling. Not part of upstream Hyperlight.
++//! `take()` returns and resets (name, count, total nanoseconds) for each probe point.
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::Instant;
++
++pub(crate) struct Probe {
++    pub name: &'static str,
++    count: AtomicU64,
++    ns: AtomicU64,
++}
++
++impl Probe {
++    pub(crate) const fn new(name: &'static str) -> Self {
++        Probe { name, count: AtomicU64::new(0), ns: AtomicU64::new(0) }
++    }
++    pub(crate) fn add(&self, since: Instant) {
++        self.count.fetch_add(1, Relaxed);
++        self.ns.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
++    }
++}
++
++pub(crate) static VCPU_RUN: Probe = Probe::new("hv_vcpu_run (each VM entry until exit)");
++pub(crate) static VCPU_RECREATE: Probe = Probe::new("vCPU destroy + create (after a restore)");
++pub(crate) static VCPU_SYNC: Probe = Probe::new("vCPU register sync before run");
++pub(crate) static RESTORE_MEMORY: Probe = Probe::new("restore: memory and mappings");
++pub(crate) static RESTORE_VCPU: Probe = Probe::new("restore: reset_vcpu + sregs");
++pub(crate) static RESTORE_TOTAL: Probe = Probe::new("restore: total");
++
++static ALL: [&Probe; 6] = [&VCPU_RUN, &VCPU_RECREATE, &VCPU_SYNC, &RESTORE_MEMORY, &RESTORE_VCPU, &RESTORE_TOTAL];
++
++/// Returns (name, count, total ns) for every probe and resets them.
++pub fn take() -> Vec<(&'static str, u64, u64)> {
++    ALL.iter()
++        .map(|p| (p.name, p.count.swap(0, Relaxed), p.ns.swap(0, Relaxed)))
++        .collect()
++}
++
++/// FORK: what the in-place vCPU reset covers: (system registers restored, general and special
++/// registers restored, SIMD/FP registers restored, readable system registers that could not be
++/// written back). All zero until a vCPU has been created with HL_FORK_VCPU_RESET=inplace.
++pub fn inplace_reset_coverage() -> (u64, u64, u64, u64) {
++    (COV[0].load(Relaxed), COV[1].load(Relaxed), COV[2].load(Relaxed), COV[3].load(Relaxed))
++}
++pub(crate) static COV: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+diff --git a/hyperlight-host/src/hypervisor/virtual_machine/hvf/fork_regs.rs b/hyperlight-host/src/hypervisor/virtual_machine/hvf/fork_regs.rs
+new file mode 100644
+index 0000000..4ca3fbe
+--- /dev/null
++++ b/hyperlight-host/src/hypervisor/virtual_machine/hvf/fork_regs.rs
+@@ -0,0 +1,233 @@
++// FORK: generated from the HVF bindings (every register constant HVF exposes). Used to reset a
++// vCPU in place to its freshly-created state instead of destroying and re-creating it.
++use super::bindings::{hv_reg_t, hv_simd_fp_reg_t, hv_sys_reg_t};
++
++pub(super) const ALL_SYS_REGS: [hv_sys_reg_t; 152] = [
++    hv_sys_reg_t::HV_SYS_REG_ACTLR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_AFSR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_AFSR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_AMAIR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APDAKEYHI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APDAKEYLO_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APDBKEYHI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APDBKEYLO_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APGAKEYHI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APGAKEYLO_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APIAKEYHI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APIAKEYLO_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APIBKEYHI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_APIBKEYLO_EL1,
++    hv_sys_reg_t::HV_SYS_REG_CNTHCTL_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CNTHP_CTL_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CNTHP_CVAL_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CNTHP_TVAL_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CNTKCTL_EL1,
++    hv_sys_reg_t::HV_SYS_REG_CNTP_CTL_EL0,
++    hv_sys_reg_t::HV_SYS_REG_CNTP_CVAL_EL0,
++    hv_sys_reg_t::HV_SYS_REG_CNTP_TVAL_EL0,
++    hv_sys_reg_t::HV_SYS_REG_CNTVOFF_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CNTV_CTL_EL0,
++    hv_sys_reg_t::HV_SYS_REG_CNTV_CVAL_EL0,
++    hv_sys_reg_t::HV_SYS_REG_CONTEXTIDR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_CPACR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_CPTR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_CSSELR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR10_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR11_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR12_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR13_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR14_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR15_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR3_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR4_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR5_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR6_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR7_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR8_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBCR9_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR10_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR11_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR12_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR13_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR14_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR15_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR3_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR4_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR5_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR6_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR7_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR8_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGBVR9_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR10_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR11_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR12_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR13_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR14_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR15_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR3_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR4_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR5_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR6_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR7_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR8_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWCR9_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR10_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR11_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR12_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR13_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR14_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR15_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR3_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR4_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR5_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR6_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR7_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR8_EL1,
++    hv_sys_reg_t::HV_SYS_REG_DBGWVR9_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ELR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ELR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_ESR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ESR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_FAR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_FAR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_HCR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_HPFAR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64DFR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64DFR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64ISAR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64ISAR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64ISAR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR3_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64MMFR4_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64PFR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64PFR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64PFR2_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64SMFR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_ID_AA64ZFR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_MAIR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_MAIR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_MDCCINT_EL1,
++    hv_sys_reg_t::HV_SYS_REG_MDCR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_MDSCR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_MIDR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_MPIDR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_PAR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SCTLR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SCTLR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_SCXTNUM_EL0,
++    hv_sys_reg_t::HV_SYS_REG_SCXTNUM_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SMCR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SMPRI_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SPSR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SPSR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_SP_EL0,
++    hv_sys_reg_t::HV_SYS_REG_SP_EL1,
++    hv_sys_reg_t::HV_SYS_REG_SP_EL2,
++    hv_sys_reg_t::HV_SYS_REG_TCR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_TCR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_TPIDR2_EL0,
++    hv_sys_reg_t::HV_SYS_REG_TPIDRRO_EL0,
++    hv_sys_reg_t::HV_SYS_REG_TPIDR_EL0,
++    hv_sys_reg_t::HV_SYS_REG_TPIDR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_TPIDR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_TTBR0_EL1,
++    hv_sys_reg_t::HV_SYS_REG_TTBR0_EL2,
++    hv_sys_reg_t::HV_SYS_REG_TTBR1_EL1,
++    hv_sys_reg_t::HV_SYS_REG_TTBR1_EL2,
++    hv_sys_reg_t::HV_SYS_REG_VBAR_EL1,
++    hv_sys_reg_t::HV_SYS_REG_VBAR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_VMPIDR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_VPIDR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_VTCR_EL2,
++    hv_sys_reg_t::HV_SYS_REG_VTTBR_EL2,
++];
++
++pub(super) const ALL_REGS: [hv_reg_t; 37] = [
++    hv_reg_t::HV_REG_CPSR,
++    hv_reg_t::HV_REG_FP,
++    hv_reg_t::HV_REG_FPCR,
++    hv_reg_t::HV_REG_FPSR,
++    hv_reg_t::HV_REG_LR,
++    hv_reg_t::HV_REG_PC,
++    hv_reg_t::HV_REG_X0,
++    hv_reg_t::HV_REG_X1,
++    hv_reg_t::HV_REG_X10,
++    hv_reg_t::HV_REG_X11,
++    hv_reg_t::HV_REG_X12,
++    hv_reg_t::HV_REG_X13,
++    hv_reg_t::HV_REG_X14,
++    hv_reg_t::HV_REG_X15,
++    hv_reg_t::HV_REG_X16,
++    hv_reg_t::HV_REG_X17,
++    hv_reg_t::HV_REG_X18,
++    hv_reg_t::HV_REG_X19,
++    hv_reg_t::HV_REG_X2,
++    hv_reg_t::HV_REG_X20,
++    hv_reg_t::HV_REG_X21,
++    hv_reg_t::HV_REG_X22,
++    hv_reg_t::HV_REG_X23,
++    hv_reg_t::HV_REG_X24,
++    hv_reg_t::HV_REG_X25,
++    hv_reg_t::HV_REG_X26,
++    hv_reg_t::HV_REG_X27,
++    hv_reg_t::HV_REG_X28,
++    hv_reg_t::HV_REG_X29,
++    hv_reg_t::HV_REG_X3,
++    hv_reg_t::HV_REG_X30,
++    hv_reg_t::HV_REG_X4,
++    hv_reg_t::HV_REG_X5,
++    hv_reg_t::HV_REG_X6,
++    hv_reg_t::HV_REG_X7,
++    hv_reg_t::HV_REG_X8,
++    hv_reg_t::HV_REG_X9,
++];
++
++pub(super) const ALL_SIMD_REGS: [hv_simd_fp_reg_t; 32] = [
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q0,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q1,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q2,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q3,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q4,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q5,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q6,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q7,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q8,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q9,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q10,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q11,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q12,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q13,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q14,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q15,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q16,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q17,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q18,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q19,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q20,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q21,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q22,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q23,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q24,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q25,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q26,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q27,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q28,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q29,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q30,
++    hv_simd_fp_reg_t::HV_SIMD_FP_REG_Q31,
++];
+diff --git a/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs b/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
+index 5a65a83..5e33f06 100644
+--- a/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
++++ b/hyperlight-host/src/hypervisor/virtual_machine/hvf/mod.rs
+@@ -78,6 +78,9 @@ use crate::hypervisor::regs::{
+ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
+ use crate::mem::shared_mem::{ReadonlySharedMemory, SharedMemoryError};
+ 
++/// FORK: every register HVF exposes, for the in-place vCPU reset.
++mod fork_regs;
++
+ #[allow(
+     dead_code,
+     non_snake_case,
+@@ -171,6 +174,57 @@ struct HvfCpu {
+     // dropped. This lets the Drop implementation know that that has
+     // happened and avoid destroying the cpu a second time.
+     destroyed_in_reset_vcpu: bool,
++
++    // FORK: the state of this vCPU right after hv_vcpu_create, so that reset_vcpu can put every
++    // register HVF exposes back to it in place, instead of destroying and re-creating the vCPU.
++    pristine: Option<Box<Pristine>>,
++}
++
++/// FORK: freshly-created vCPU state, captured once per vCPU.
++struct Pristine {
++    /// System registers that could be read and written back on a fresh vCPU.
++    sys: Vec<(bindings::hv_sys_reg_t, u64)>,
++    regs: Vec<(bindings::hv_reg_t, u64)>,
++    simd: Vec<(bindings::hv_simd_fp_reg_t, u128)>,
++    vtimer_offset: u64,
++    vtimer_masked: bool,
++    sme: bindings::hv_vcpu_sme_state_t,
++    /// Readable system registers that refused to be written back (ID registers and the like).
++    #[allow(dead_code)]
++    unsettable: usize,
++}
++
++type GetSme = unsafe extern "C" fn(bindings::hv_vcpu_t, *mut bindings::hv_vcpu_sme_state_t) -> bindings::hv_return_t;
++type SetSme = unsafe extern "C" fn(bindings::hv_vcpu_t, *const bindings::hv_vcpu_sme_state_t) -> bindings::hv_return_t;
++
++/// FORK: the SME state functions, looked up at run time so the binary does not require a macOS
++/// version that has them.
++fn fork_sme() -> (Option<GetSme>, Option<SetSme>) {
++    unsafe extern "C" {
++        fn dlsym(handle: *mut ffi::c_void, symbol: *const ffi::c_char) -> *mut ffi::c_void;
++    }
++    const RTLD_DEFAULT: *mut ffi::c_void = -2isize as *mut ffi::c_void;
++    static F: LazyLock<(usize, usize)> = LazyLock::new(|| unsafe {
++        (
++            dlsym(RTLD_DEFAULT, c"hv_vcpu_get_sme_state".as_ptr()) as usize,
++            dlsym(RTLD_DEFAULT, c"hv_vcpu_set_sme_state".as_ptr()) as usize,
++        )
++    });
++    let (g, s) = *F;
++    unsafe {
++        (
++            (g != 0).then(|| core::mem::transmute::<usize, GetSme>(g)),
++            (s != 0).then(|| core::mem::transmute::<usize, SetSme>(s)),
++        )
++    }
++}
++
++/// FORK: how to reset a vCPU after a restore. `HL_FORK_VCPU_RESET=inplace` resets every register
++/// in place; anything else (the default) keeps upstream's destroy + create.
++fn fork_inplace_reset() -> bool {
++    static V: LazyLock<bool> =
++        LazyLock::new(|| std::env::var("HL_FORK_VCPU_RESET").map(|v| v == "inplace").unwrap_or(false));
++    *V
+ }
+ 
+ #[derive(Debug)]
+@@ -210,13 +264,90 @@ impl HvfCpu {
+             ret
+         }
+         .is_success()?;
+-        Ok(Self {
++        let mut cpu = Self {
+             id: unsafe { vcpu.assume_init() },
+             exit,
+             current_loaded: None,
+             destroyed_in_reset_vcpu: false,
+-        })
++            pristine: None,
++        };
++        if fork_inplace_reset() {
++            cpu.pristine = Some(Box::new(cpu.fork_capture_pristine()?));
++        }
++        Ok(cpu)
++    }
++
++    /// FORK: reads every register HVF exposes on this (fresh) vCPU. A system register is kept only
++    /// if it can also be written back, so the in-place reset never depends on a failing write.
++    fn fork_capture_pristine(&mut self) -> Result<Pristine, HypervisorError> {
++        use self::fork_regs::{ALL_REGS, ALL_SIMD_REGS, ALL_SYS_REGS};
++        let mut sys = Vec::with_capacity(ALL_SYS_REGS.len());
++        let mut unsettable = 0;
++        for r in ALL_SYS_REGS {
++            let mut v = 0u64;
++            if unsafe { bindings::hv_vcpu_get_sys_reg(self.id, r, &raw mut v) }.is_success().is_err() {
++                continue; // not readable here (for example EL2 state without nested virtualization)
++            }
++            if unsafe { bindings::hv_vcpu_set_sys_reg(self.id, r, v) }.is_success().is_ok() {
++                sys.push((r, v));
++            } else {
++                unsettable += 1;
++            }
++        }
++        let regs = ALL_REGS
++            .iter()
++            .map(|r| Ok((*r, self.hv_vcpu_get_reg(*r)?)))
++            .collect::<Result<Vec<_>, HypervisorError>>()?;
++        let simd = ALL_SIMD_REGS
++            .iter()
++            .map(|r| Ok((*r, self.hv_vcpu_get_simd_fp_reg(*r)?)))
++            .collect::<Result<Vec<_>, HypervisorError>>()?;
++        let mut vtimer_offset = 0u64;
++        unsafe { bindings::hv_vcpu_get_vtimer_offset(self.id, &raw mut vtimer_offset) }.is_success()?;
++        let mut vtimer_masked = false;
++        unsafe { bindings::hv_vcpu_get_vtimer_mask(self.id, &raw mut vtimer_masked) }.is_success()?;
++        let mut sme = bindings::hv_vcpu_sme_state_t { streaming_sve_mode_enabled: false, za_storage_enabled: false };
++        // SME may be unsupported on this host or macOS version; then there is no SME state to reset.
++        if let Some(get_sme) = fork_sme().0 {
++            let _ = unsafe { get_sme(self.id, &raw mut sme) };
++        }
++        for (i, n) in [sys.len(), regs.len(), simd.len(), unsettable].into_iter().enumerate() {
++            crate::fork_stats::COV[i].store(n as u64, core::sync::atomic::Ordering::Relaxed);
++        }
++        Ok(Pristine { sys, regs, simd, vtimer_offset, vtimer_masked, sme, unsettable })
+     }
++
++    /// FORK: puts every captured register back, plus interrupt, SError, timer and SME state.
++    fn fork_reset_in_place(&mut self) -> Result<(), HypervisorError> {
++        let p = self.pristine.take().expect("pristine state");
++        let result = (|| {
++            for (r, v) in &p.sys {
++                unsafe { bindings::hv_vcpu_set_sys_reg(self.id, *r, *v) }.is_success()?;
++            }
++            for (r, v) in &p.regs {
++                self.hv_vcpu_set_reg(*r, *v)?;
++            }
++            for (r, v) in &p.simd {
++                self.hv_vcpu_set_simd_fp_reg(*r, *v)?;
++            }
++            unsafe { bindings::hv_vcpu_set_vtimer_offset(self.id, p.vtimer_offset) }.is_success()?;
++            unsafe { bindings::hv_vcpu_set_vtimer_mask(self.id, p.vtimer_masked) }.is_success()?;
++            for t in [bindings::hv_interrupt_type_t_HV_INTERRUPT_TYPE_IRQ, bindings::hv_interrupt_type_t_HV_INTERRUPT_TYPE_FIQ] {
++                unsafe { bindings::hv_vcpu_set_pending_interrupt(self.id, t, false) }.is_success()?;
++            }
++            // (A pending SError is injected by the host only; the guest cannot set it, so there is
++            // nothing to reset. hv_vcpu_set_serror is also absent on this macOS.)
++            if let Some(set_sme) = fork_sme().1 {
++                let _ = unsafe { set_sme(self.id, &raw const p.sme) };
++            }
++            // TLB: every restore sets pending_tlb_flush, so the next entry starts at the guest's
++            // TLB-flush instruction (host-chosen PC, code in the read-only snapshot).
++            Ok(())
++        })();
++        self.pristine = Some(p);
++        result
++    }
++
+     /// Must be called only once per thread.
+     ///
+     /// Returns the cpu and a boolean indicating whether it's wise to
+@@ -249,6 +380,16 @@ impl HvfCpu {
+     }
+ 
+     fn reset_vcpu(&mut self) -> Result<(), HypervisorError> {
++        let fork_t = std::time::Instant::now();
++        let r = self.reset_vcpu_inner();
++        crate::fork_stats::VCPU_RECREATE.add(fork_t);
++        r
++    }
++
++    fn reset_vcpu_inner(&mut self) -> Result<(), HypervisorError> {
++        if fork_inplace_reset() && self.pristine.is_some() && !self.destroyed_in_reset_vcpu {
++            return self.fork_reset_in_place();
++        }
+         // TODO: figure out if there is a more efficient way to clear
+         // all the state
+         if !self.destroyed_in_reset_vcpu {
+@@ -551,7 +692,10 @@ impl HvfCpu {
+     }
+ 
+     fn sync_state_from_vm(&mut self, vm: &mut HvfVm) -> Result<(), HvfSyncError> {
+-        let epoch = self.sync_state_from(vm.id, &vm.regs, &vm.sregs, &vm.fpu)?;
++        let fork_t = std::time::Instant::now();
++        let epoch = self.sync_state_from(vm.id, &vm.regs, &vm.sregs, &vm.fpu);
++        crate::fork_stats::VCPU_SYNC.add(fork_t);
++        let epoch = epoch?;
+         // update epoch eagerly, since at this point the vcpu
+         // epoch has been updated to the max, so if we returned early (e.g. due
+         // to an error in the next call(s)) it would be possible
+@@ -608,7 +752,9 @@ impl HvfCpu {
+     }
+ 
+     fn run(&mut self) -> Result<VmExit, HypervisorError> {
++        let fork_t = std::time::Instant::now();
+         let ret = unsafe { bindings::hv_vcpu_run(self.id) };
++        crate::fork_stats::VCPU_RUN.add(fork_t);
+         if let Some(EpochStamped { ref mut epoch, .. }) = self.current_loaded {
+             *epoch += 1;
+         }
+@@ -1232,6 +1378,15 @@ impl VirtualMachine for HvfVm {
+     #[cfg(target_arch = "aarch64")]
+     fn reset_vcpu(&mut self) -> std::result::Result<(), ResetVcpuError> {
+         self.id.epoch += 1;
++        // FORK FIX: after every run, sync_state_to_vm caches the vCPU's FP/SIMD registers (FPCR,
++        // FPSR, Q0-Q31) here, and the next sync re-applies them. Without this reset, a restored
++        // sandbox got the previous call's FP/SIMD state back: a cross-request leak. General
++        // registers are rewritten for every call and system registers come from the snapshot, so
++        // FP/SIMD state was the only part that survived. Reset it to a fresh vCPU's (all zero).
++        self.fpu = EpochStamped {
++            value: Default::default(),
++            epoch: self.id.epoch,
++        };
+         Ok(())
+     }
+ 
+diff --git a/hyperlight-host/src/lib.rs b/hyperlight-host/src/lib.rs
+index 6990823..00adc4f 100644
+--- a/hyperlight-host/src/lib.rs
++++ b/hyperlight-host/src/lib.rs
+@@ -55,6 +55,8 @@ pub(crate) mod built_info {
+ }
+ /// Dealing with errors, including errors across VM boundaries
+ pub mod error;
++/// FORK: profiling counters (not upstream).
++pub mod fork_stats;
+ /// Wrappers for host and guest functions.
+ pub mod func;
+ /// Wrappers for hypervisor implementations
+diff --git a/hyperlight-host/src/sandbox/initialized.rs b/hyperlight-host/src/sandbox/initialized.rs
+index f7780d4..7ae008c 100644
+--- a/hyperlight-host/src/sandbox/initialized.rs
++++ b/hyperlight-host/src/sandbox/initialized.rs
+@@ -708,6 +708,13 @@ impl Sandbox {
+     /// ```
+     #[instrument(err(Debug), skip_all, parent = Span::current())]
+     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
++        let fork_t = std::time::Instant::now();
++        let r = self.restore_inner(snapshot);
++        crate::fork_stats::RESTORE_TOTAL.add(fork_t);
++        r
++    }
++
++    fn restore_inner(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+         if self.status.is_unrecoverable() {
+             return Err(HyperlightError::UnrecoverableSandbox);
+         }
+@@ -765,20 +772,26 @@ impl Sandbox {
+ 
+         self.remove_dynamic_mappings()?;
+ 
+-        if let Err(error) = self.restore_memory_and_mappings(&snapshot) {
++        let fork_t = std::time::Instant::now();
++        let fork_r = self.restore_memory_and_mappings(&snapshot);
++        crate::fork_stats::RESTORE_MEMORY.add(fork_t);
++        if let Err(error) = fork_r {
+             self.status = SandboxStatus::Unrecoverable;
+             return Err(error);
+         }
+ 
+         // Restore captured MSR state as part of the x86_64 vCPU reset.
+-        self.vm
++        let fork_t = std::time::Instant::now();
++        let fork_r = self.vm
+             .reset_vcpu(
+                 snapshot.root_pt_gpa(),
+                 sregs,
+                 #[cfg(target_arch = "x86_64")]
+                 msrs,
+             )
+-            .map_err(HyperlightVmError::Restore)?;
++            .map_err(HyperlightVmError::Restore);
++        crate::fork_stats::RESTORE_VCPU.add(fork_t);
++        fork_r?;
+ 
+         self.vm.set_stack_top(snapshot.stack_top_gva());
+         self.vm.set_next_action(snapshot.next_action());
+-- 
+2.54.0 (Apple Git-157)
+
